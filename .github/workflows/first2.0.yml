@@ -1,0 +1,310 @@
+
+name: Windows RDP via Pinggy
+
+on:
+  workflow_dispatch:
+
+jobs:
+  rdp:
+    runs-on: windows-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Enable RDP
+        shell: powershell
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:RDP_PASSWORD)) {
+            throw "RDP_PASSWORD secret is missing."
+          }
+
+          Set-ItemProperty `
+            -Path "HKLM:\System\CurrentControlSet\Control\Terminal Server" `
+            -Name "fDenyTSConnections" -Value 0
+
+          Set-ItemProperty `
+            -Path "HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp" `
+            -Name "UserAuthentication" -Value 1
+
+          Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
+
+          Set-Service -Name TermService -StartupType Automatic
+          Start-Service -Name TermService
+
+          net user runneradmin "$env:RDP_PASSWORD"
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to configure RDP user."
+          }
+
+          Write-Host "RDP enabled with Network Level Authentication."
+
+          $ready = $false
+
+          for ($i = 0; $i -lt 30; $i++) {
+            if ((Test-NetConnection 127.0.0.1 -Port 3389 -InformationLevel Quiet)) {
+              $ready = $true
+              break
+            }
+            Start-Sleep -Seconds 2
+          }
+
+          if (-not $ready) {
+            throw "RDP did not start listening on port 3389."
+          }
+
+          Write-Host "RDP is listening on port 3389."
+
+      - name: Prepare OpenSSH
+        shell: powershell
+        run: |
+          $ssh = Get-Command ssh.exe -ErrorAction SilentlyContinue
+
+          if (-not $ssh) {
+            Write-Host "Installing OpenSSH Client..."
+
+            Add-WindowsCapability -Online `
+              -Name OpenSSH.Client~~~~0.0.1.0
+
+            $ssh = Get-Command ssh.exe -ErrorAction SilentlyContinue
+          }
+
+          if (-not $ssh) {
+            throw "OpenSSH Client is unavailable."
+          }
+
+          Write-Host "SSH executable: $($ssh.Source)"
+
+      - name: Pinggy Tunnel - Auto Recovery and Keep Alive
+        shell: powershell
+        run: |
+          $sshPath = (Get-Command ssh.exe).Source
+
+          $logDir = "C:\pinggy"
+          New-Item -ItemType Directory -Path $logDir -Force | Out-Null
+
+          $deadline = (Get-Date).AddMinutes(345)
+
+          $script:sshProcess = $null
+          $script:currentHost = $null
+          $script:currentPort = $null
+          $script:pinggyOut = $null
+          $script:pinggyErr = $null
+
+          function Stop-Pinggy {
+            if ($script:sshProcess) {
+              try {
+                if (-not $script:sshProcess.HasExited) {
+                  $script:sshProcess.Kill()
+                  $script:sshProcess.WaitForExit(5000) | Out-Null
+                }
+                $script:sshProcess.Dispose()
+              }
+              catch {
+                Write-Host "Cleanup: $_"
+              }
+
+              $script:sshProcess = $null
+            }
+          }
+
+          function Start-PinggyTunnel {
+
+            while ((Get-Date) -lt $deadline) {
+
+              Stop-Pinggy
+
+              $attempt = [Guid]::NewGuid().ToString("N").Substring(0,8)
+
+              $script:pinggyOut = Join-Path $logDir "$attempt-out.txt"
+              $script:pinggyErr = Join-Path $logDir "$attempt-err.txt"
+
+              Write-Host ""
+              Write-Host "========================================"
+              Write-Host "Starting Pinggy tunnel..."
+              Write-Host "Attempt: $attempt"
+              Write-Host "========================================"
+
+              try {
+                $psi = New-Object System.Diagnostics.ProcessStartInfo
+
+                $psi.FileName = $sshPath
+
+                $psi.Arguments = "-N -p 443 -o ConnectTimeout=20 -o ServerAliveInterval=20 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes -o StrictHostKeyChecking=accept-new -R 0:127.0.0.1:3389 tcp@free.pinggy.io"
+
+                $psi.UseShellExecute = $false
+                $psi.CreateNoWindow = $true
+
+                $psi.RedirectStandardInput = $true
+                $psi.RedirectStandardOutput = $true
+                $psi.RedirectStandardError = $true
+
+                $p = New-Object System.Diagnostics.Process
+                $p.StartInfo = $psi
+
+                $stdoutHandler = [System.Diagnostics.DataReceivedEventHandler] {
+                  param($sender, $eventArgs)
+
+                  if ($null -ne $eventArgs.Data) {
+                    [System.IO.File]::AppendAllText(
+                      $script:pinggyOut,
+                      $eventArgs.Data + [Environment]::NewLine
+                    )
+                  }
+                }
+
+                $stderrHandler = [System.Diagnostics.DataReceivedEventHandler] {
+                  param($sender, $eventArgs)
+
+                  if ($null -ne $eventArgs.Data) {
+                    [System.IO.File]::AppendAllText(
+                      $script:pinggyErr,
+                      $eventArgs.Data + [Environment]::NewLine
+                    )
+                  }
+                }
+
+                $p.add_OutputDataReceived($stdoutHandler)
+                $p.add_ErrorDataReceived($stderrHandler)
+
+                [System.IO.File]::WriteAllText($script:pinggyOut, "")
+                [System.IO.File]::WriteAllText($script:pinggyErr, "")
+
+                $null = $p.Start()
+
+                $script:sshProcess = $p
+
+                $p.BeginOutputReadLine()
+                $p.BeginErrorReadLine()
+
+                # Send an empty response if Pinggy requests
+                # an SSH password.
+                $p.StandardInput.WriteLine("")
+                $p.StandardInput.Flush()
+                $p.StandardInput.Close()
+
+              }
+              catch {
+                Write-Host "SSH launch error: $_"
+                Stop-Pinggy
+                Start-Sleep -Seconds 10
+                continue
+              }
+
+              $hostName = $null
+              $port = $null
+
+              # Wait for Pinggy to assign a public TCP endpoint.
+              for ($i = 0; $i -lt 30; $i++) {
+
+                Start-Sleep -Seconds 2
+
+                if ($p.HasExited) {
+                  Write-Host "SSH process exited during connection."
+                  break
+                }
+
+                $logs = ""
+
+                foreach ($file in @($script:pinggyOut, $script:pinggyErr)) {
+                  if (Test-Path $file) {
+                    $logs += Get-Content $file -Raw -ErrorAction SilentlyContinue
+                  }
+                }
+
+                if ($logs -match 'tcp://(?<host>[A-Za-z0-9.-]+):(?<port>\d+)') {
+                  $hostName = $Matches["host"]
+                  $port = $Matches["port"]
+                  break
+                }
+              }
+
+              if ($hostName -and $port -and -not $p.HasExited) {
+
+                $script:currentHost = $hostName
+                $script:currentPort = $port
+
+                Write-Host ""
+                Write-Host "========================================"
+                Write-Host "PINGGY CONNECTED SUCCESSFULLY"
+                Write-Host "RDP HOST: $hostName`:$port"
+                Write-Host "USERNAME: runneradmin"
+                Write-Host "PASSWORD: RDP_PASSWORD secret"
+                Write-Host "========================================"
+
+                Write-Host "::notice title=New RDP address::$hostName`:$port"
+
+                return $true
+              }
+
+              Write-Host "No valid Pinggy address received."
+
+              Write-Host "Standard output:"
+              Get-Content $script:pinggyOut -ErrorAction SilentlyContinue
+
+              Write-Host "Standard error:"
+              Get-Content $script:pinggyErr -ErrorAction SilentlyContinue
+
+              Stop-Pinggy
+
+              Write-Host "Retrying Pinggy in 10 seconds..."
+              Start-Sleep -Seconds 10
+            }
+
+            return $false
+          }
+
+          # Initial connection and subsequent automatic recovery.
+          $nextRotation = Get-Date
+
+          $counter = 0
+
+          while ((Get-Date) -lt $deadline) {
+
+            $counter++
+
+            $needsReconnect = $false
+
+            if (-not $script:sshProcess) {
+              $needsReconnect = $true
+            }
+            elseif ($script:sshProcess.HasExited) {
+              Write-Host "Pinggy SSH process has exited."
+              $needsReconnect = $true
+            }
+            elseif ((Get-Date) -ge $nextRotation) {
+              Write-Host "55-minute tunnel rotation reached."
+              Write-Host "Creating a fresh Pinggy address..."
+              $needsReconnect = $true
+            }
+
+            if ($needsReconnect) {
+
+              Stop-Pinggy
+
+              $connected = Start-PinggyTunnel
+
+              if ($connected) {
+                $nextRotation = (Get-Date).AddMinutes(55)
+              }
+              else {
+                Write-Host "Connection unavailable. Retrying..."
+                Start-Sleep -Seconds 10
+              }
+            }
+
+            if ($script:sshProcess -and -not $script:sshProcess.HasExited) {
+
+              Write-Host "Alive | Pinggy=RUNNING | Address=$($script:currentHost):$($script:currentPort) | Tick=$counter"
+            }
+
+            Start-Sleep -Seconds 10
+          }
+
+          Write-Host "Six-hour session ending."
+
+          Stop-Pinggy
+
+          Write-Host "Pinggy tunnel stopped."
+
