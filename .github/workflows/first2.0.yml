@@ -1,4 +1,3 @@
-
 name: Windows RDP via OpenPort
 
 on:
@@ -11,287 +10,128 @@ jobs:
     permissions:
       contents: read
 
-    env:
-      RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
-
     steps:
       - name: Enable RDP
         shell: powershell
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
         run: |
           $ErrorActionPreference = "Stop"
+          if ([string]::IsNullOrWhiteSpace($env:RDP_PASSWORD)) { throw "RDP_PASSWORD secret is missing." }
 
-          if ([string]::IsNullOrWhiteSpace($env:RDP_PASSWORD)) {
-            throw "RDP_PASSWORD secret is missing."
-          }
-
-          Write-Host "=========================================="
-          Write-Host "ENABLING REMOTE DESKTOP"
-          Write-Host "=========================================="
-
-          Set-ItemProperty `
-            -Path "HKLM:\System\CurrentControlSet\Control\Terminal Server" `
-            -Name "fDenyTSConnections" -Value 0
-
-          Set-ItemProperty `
-            -Path "HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp" `
-            -Name "UserAuthentication" -Value 1
-
+          Set-ItemProperty -Path "HKLM:\System\CurrentControlSet\Control\Terminal Server" -Name "fDenyTSConnections" -Value 0
+          Set-ItemProperty -Path "HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp" -Name "UserAuthentication" -Value 0
           Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
 
           net user runneradmin "$env:RDP_PASSWORD"
-          if ($LASTEXITCODE -ne 0) {
-            throw "Failed to configure runneradmin password."
-          }
-
-          Add-LocalGroupMember -Group "Remote Desktop Users" `
-            -Member "runneradmin" -ErrorAction SilentlyContinue
+          if ($LASTEXITCODE -ne 0) { throw "Failed to set runneradmin password." }
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "runneradmin" -ErrorAction SilentlyContinue
 
           Set-Service -Name TermService -StartupType Automatic
           Start-Service -Name TermService
 
           $wait = 0
           do {
-            $listener = Get-NetTCPConnection -LocalPort 3389 `
-              -State Listen -ErrorAction SilentlyContinue
-
-            if ($listener) { break }
-
-            Start-Sleep -Seconds 2
-            $wait += 2
+            $l = Get-NetTCPConnection -LocalPort 3389 -State Listen -ErrorAction SilentlyContinue
+            if ($l) { break }
+            Start-Sleep -Seconds 2; $wait += 2
           } while ($wait -lt 30)
+          if (-not $l) { throw "RDP is not listening on 3389." }
+          Write-Host "RDP enabled and listening on 3389"
 
-          if (-not $listener) {
-            throw "RDP is not listening on port 3389."
-          }
-
-          Write-Host "RDP is enabled and listening on port 3389."
-          Write-Host "Username: runneradmin"
-
-      - name: Enable Windows Dark Mode
+      - name: Enable Dark Mode
         shell: powershell
         run: |
-          $ErrorActionPreference = "Stop"
-
-          Write-Host "=========================================="
-          Write-Host "ENABLING WINDOWS DARK MODE"
-          Write-Host "=========================================="
-
           $regPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
-
-          if (-not (Test-Path $regPath)) {
-            New-Item -Path $regPath -Force | Out-Null
-          }
-
-          Set-ItemProperty -Path $regPath `
-            -Name "AppsUseLightTheme" -Value 0 -Type Dword -Force
-
-          Set-ItemProperty -Path $regPath `
-            -Name "SystemUsesLightTheme" -Value 0 -Type Dword -Force
-
+          if (-not (Test-Path $regPath)) { New-Item -Path $regPath -Force | Out-Null }
+          Set-ItemProperty -Path $regPath -Name "AppsUseLightTheme" -Value 0 -Type Dword -Force
+          Set-ItemProperty -Path $regPath -Name "SystemUsesLightTheme" -Value 0 -Type Dword -Force
           Stop-Process -Name explorer -Force -ErrorAction SilentlyContinue
           Start-Sleep -Seconds 2
           Start-Process explorer.exe
           Start-Sleep -Seconds 3
+          Write-Host "Dark mode enabled"
 
-          $apps = Get-ItemPropertyValue -Path $regPath -Name "AppsUseLightTheme"
-          $system = Get-ItemPropertyValue -Path $regPath -Name "SystemUsesLightTheme"
-
-          Write-Host "Dark mode registry settings applied."
-          Write-Host "Apps: $(if ($apps -eq 0) {'Dark'} else {'Light'})"
-          Write-Host "Windows interface: $(if ($system -eq 0) {'Dark'} else {'Light'})"
-
-      - name: Install OpenPort
+      - name: Install OpenPort (official installer)
         shell: powershell
         run: |
           $ErrorActionPreference = "Stop"
+          $installer = "$env:TEMP\openport_installer.exe"
+          Invoke-WebRequest -Uri "https://openport.io/download/openport_latest_windows.exe" -OutFile $installer
+          Start-Process -FilePath $installer -ArgumentList "/S" -Wait
+          Start-Sleep -Seconds 5
 
-          Write-Host "=========================================="
-          Write-Host "INSTALLING OPENPORT"
-          Write-Host "=========================================="
-
-          Invoke-WebRequest `
-            -Uri "https://openport.pw/install.ps1" `
-            -OutFile "$env:TEMP\openport-install.ps1"
-
-          & "$env:TEMP\openport-install.ps1"
-
-          $machinePath = [Environment]::GetEnvironmentVariable("Path", "Machine")
-          $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
-          $env:Path = "$machinePath;$userPath;$env:Path"
-
-          $openport = Get-Command openport -ErrorAction SilentlyContinue
-
-          if (-not $openport) {
-            $candidates = @(
-              "$env:LOCALAPPDATA\Programs\OpenPort\openport.exe",
-              "$env:ProgramFiles\OpenPort\openport.exe",
-              "$env:USERPROFILE\.openport\openport.exe"
-            )
-
-            foreach ($candidate in $candidates) {
-              if (Test-Path $candidate) {
-                $openport = $candidate
-                break
-              }
+          # Locate openport.exe wherever the installer put it
+          $exe = $null
+          $cmd = Get-Command openport -ErrorAction SilentlyContinue
+          if ($cmd) { $exe = $cmd.Source }
+          if (-not $exe) {
+            $roots = @($env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:LOCALAPPDATA, "C:\ProgramData")
+            foreach ($r in $roots) {
+              if (-not $r) { continue }
+              $f = Get-ChildItem -Path $r -Filter "openport.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+              if ($f) { $exe = $f.FullName; break }
             }
           }
+          if (-not $exe) { throw "openport.exe not found after install" }
 
-          if (-not $openport) {
-            throw "OpenPort executable was not found after installation."
-          }
+          Write-Host "OpenPort found at: $exe"
+          "OPENPORT_EXE=$exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
-          if ($openport -is [string]) {
-            $openportPath = $openport
-          } else {
-            $openportPath = $openport.Source
-          }
-
-          "OPENPORT_EXE=$openportPath" | Out-File `
-            -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-
-          Write-Host "OpenPort installed successfully."
-
-      - name: Start OpenPort RDP Tunnel
+      - name: OpenPort Tunnel + Keep Alive
         shell: powershell
-        timeout-minutes: 350
         run: |
-          $ErrorActionPreference = "Stop"
-
-          $logDir = "C:\openport-logs"
-          $stdout = "$logDir\stdout.log"
-          $stderr = "$logDir\stderr.log"
-
-          New-Item -ItemType Directory -Path $logDir -Force | Out-Null
-
-          $openportExe = $env:OPENPORT_EXE
-
-          if (-not (Test-Path $openportExe)) {
-            throw "OpenPort executable does not exist: $openportExe"
-          }
-
+          $exe = $env:OPENPORT_EXE
           $startTime = Get-Date
-          $maxRunTime = $startTime.AddMinutes(345)
-          $healthInterval = 300
-          $lastHealthCheck = Get-Date
-          $process = $null
-          $endpoint = $null
-          $stdoutPosition = 0
-          $stderrPosition = 0
+          $maxRun = $startTime.AddMinutes(345)
+          $attempt = 0
 
-          function Start-OpenPortTunnel {
-            Write-Host ""
-            Write-Host "Starting OpenPort tunnel..."
+          while ((Get-Date) -lt $maxRun) {
+            $attempt++
+            $out = "$env:TEMP\op_out_$attempt.txt"
+            $err = "$env:TEMP\op_err_$attempt.txt"
 
-            $listener = Get-NetTCPConnection -LocalPort 3389 `
-              -State Listen -ErrorAction SilentlyContinue
+            Write-Host "--- Starting OpenPort tunnel (#$attempt) ---"
+            $p = Start-Process -FilePath $exe `
+              -ArgumentList @("3389", "--ip-link-protection", "False") `
+              -RedirectStandardOutput $out -RedirectStandardError $err -NoNewWindow -PassThru
 
-            if (-not $listener) {
-              Write-Host "RDP listener missing. Restarting Remote Desktop service..."
-              Restart-Service -Name TermService -Force
+            $seenOut = 0
+            $seenErr = 0
+            $printed = $false
+            $lastBeat = Get-Date
+
+            while (-not $p.HasExited -and (Get-Date) -lt $maxRun) {
+              foreach ($f in @(@($out, "o"), @($err, "e"))) {
+                $path = $f[0]
+                $lines = @()
+                try { $lines = @(Get-Content $path -ErrorAction Stop) } catch {}
+                $seen = if ($f[1] -eq "o") { $seenOut } else { $seenErr }
+                while ($seen -lt $lines.Count) {
+                  $line = "$($lines[$seen])"
+                  $seen++
+                  Write-Host "[OPENPORT] $line"
+                  if ($line -match "(?i)([a-z0-9][a-z0-9\.\-]*\.[a-z]{2,}):(\d{2,5})" -and $line -match "(?i)forward") {
+                    Write-Host "==========================================="
+                    Write-Host "RDP HOST:  $($Matches[1]):$($Matches[2])"
+                    Write-Host "USERNAME:  runneradmin"
+                    Write-Host "PASSWORD:  (your RDP_PASSWORD secret)"
+                    Write-Host "==========================================="
+                    $printed = $true
+                  }
+                }
+                if ($f[1] -eq "o") { $seenOut = $seen } else { $seenErr = $seen }
+              }
+
+              if (((Get-Date) - $lastBeat).TotalSeconds -ge 300) {
+                $el = (Get-Date) - $startTime
+                Write-Host "Alive | Elapsed: $($el.ToString('hh\:mm\:ss')) | Address printed: $printed"
+                $lastBeat = Get-Date
+              }
               Start-Sleep -Seconds 5
             }
 
-            Remove-Item $stdout, $stderr -Force -ErrorAction SilentlyContinue
-
-            $p = Start-Process `
-              -FilePath $openportExe `
-              -ArgumentList "3389" `
-              -PassThru `
-              -RedirectStandardOutput $stdout `
-              -RedirectStandardError $stderr
-
-            Write-Host "OpenPort process ID: $($p.Id)"
-            return $p
+            if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+            Write-Host "OpenPort exited - restarting in 5s (the port may change, check the newest RDP HOST)"
+            Start-Sleep -Seconds 5
           }
-
-          function Read-TunnelLogs {
-            if (Test-Path $stdout) {
-              $lines = Get-Content $stdout
-
-              while ($script:stdoutPosition -lt $lines.Count) {
-                $line = $lines[$script:stdoutPosition]
-                $script:stdoutPosition++
-
-                if ($line -match 'Forwarding\s+([0-9a-zA-Z.-]+):(\d+)\s+->\s+127\.0\.0\.1:3389') {
-                  $hostAddress = $Matches[1]
-                  $port = $Matches[2]
-                  $script:endpoint = "${hostAddress}:${port}"
-
-                  Write-Host ""
-                  Write-Host "=========================================="
-                  Write-Host "PUBLIC RDP ADDRESS: $script:endpoint"
-                  Write-Host "USERNAME: runneradmin"
-                  Write-Host "PASSWORD: Your RDP_PASSWORD secret"
-                  Write-Host "=========================================="
-                  Write-Host ""
-                } else {
-                  Write-Host "[OPENPORT] $line"
-                }
-              }
-            }
-
-            if (Test-Path $stderr) {
-              $lines = Get-Content $stderr
-
-              while ($script:stderrPosition -lt $lines.Count) {
-                $line = $lines[$script:stderrPosition]
-                $script:stderrPosition++
-                Write-Host "[OPENPORT ERROR] $line"
-              }
-            }
-          }
-
-          Write-Host "=========================================="
-          Write-Host "OPENPORT RDP TUNNEL"
-          Write-Host "Local service: 127.0.0.1:3389"
-          Write-Host "Relay: openport.pw"
-          Write-Host "Session target: 345 minutes"
-          Write-Host "=========================================="
-
-          $process = Start-OpenPortTunnel
-
-          while ((Get-Date) -lt $maxRunTime) {
-            Start-Sleep -Seconds 10
-
-            Read-TunnelLogs
-
-            if ($process.HasExited) {
-              Write-Host "OpenPort process exited. Restarting tunnel..."
-              $process = Start-OpenPortTunnel
-              $stdoutPosition = 0
-              $stderrPosition = 0
-              $lastHealthCheck = Get-Date
-              continue
-            }
-
-            $now = Get-Date
-
-            if (($now - $lastHealthCheck).TotalSeconds -ge $healthInterval) {
-              $elapsed = $now - $startTime
-
-              Write-Host ""
-              Write-Host "=========================================="
-              Write-Host "TUNNEL HEALTH CHECK"
-              Write-Host "Status: RUNNING"
-              Write-Host "Process ID: $($process.Id)"
-              Write-Host "Elapsed: $($elapsed.ToString('hh\:mm\:ss'))"
-
-              if ($endpoint) {
-                Write-Host "RDP address: $endpoint"
-              } else {
-                Write-Host "Waiting for public endpoint..."
-              }
-
-              Write-Host "=========================================="
-
-              $lastHealthCheck = $now
-            }
-          }
-
-          Write-Host "Session duration reached. Stopping OpenPort..."
-
-          if ($process -and -not $process.HasExited) {
-            Stop-Process -Id $process.Id -Force
-          }
-
-          Write-Host "OpenPort session ended."
