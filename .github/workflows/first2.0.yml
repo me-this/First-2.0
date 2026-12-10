@@ -1,4 +1,4 @@
-name: Windows RDP via OpenPort
+name: Windows RDP via Pinggy
 
 on:
   workflow_dispatch:
@@ -7,131 +7,92 @@ jobs:
   rdp:
     runs-on: windows-latest
     timeout-minutes: 360
-    permissions:
-      contents: read
 
     steps:
       - name: Enable RDP
         shell: powershell
-        env:
-          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
         run: |
-          $ErrorActionPreference = "Stop"
-          if ([string]::IsNullOrWhiteSpace($env:RDP_PASSWORD)) { throw "RDP_PASSWORD secret is missing." }
-
           Set-ItemProperty -Path "HKLM:\System\CurrentControlSet\Control\Terminal Server" -Name "fDenyTSConnections" -Value 0
-          Set-ItemProperty -Path "HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp" -Name "UserAuthentication" -Value 0
           Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
-
-          net user runneradmin "$env:RDP_PASSWORD"
-          if ($LASTEXITCODE -ne 0) { throw "Failed to set runneradmin password." }
-          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "runneradmin" -ErrorAction SilentlyContinue
-
-          Set-Service -Name TermService -StartupType Automatic
-          Start-Service -Name TermService
-
-          $wait = 0
-          do {
-            $l = Get-NetTCPConnection -LocalPort 3389 -State Listen -ErrorAction SilentlyContinue
-            if ($l) { break }
-            Start-Sleep -Seconds 2; $wait += 2
-          } while ($wait -lt 30)
-          if (-not $l) { throw "RDP is not listening on 3389." }
-          Write-Host "RDP enabled and listening on 3389"
+          Set-ItemProperty -Path "HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp" -Name "UserAuthentication" -Value 0
+          net user runneradmin "${{ secrets.RDP_PASSWORD }}"
+          Write-Host "RDP enabled"
 
       - name: Enable Dark Mode
         shell: powershell
         run: |
           $regPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
-          if (-not (Test-Path $regPath)) { New-Item -Path $regPath -Force | Out-Null }
           Set-ItemProperty -Path $regPath -Name "AppsUseLightTheme" -Value 0 -Type Dword -Force
           Set-ItemProperty -Path $regPath -Name "SystemUsesLightTheme" -Value 0 -Type Dword -Force
           Stop-Process -Name explorer -Force -ErrorAction SilentlyContinue
-          Start-Sleep -Seconds 2
           Start-Process explorer.exe
           Start-Sleep -Seconds 3
-          Write-Host "Dark mode enabled"
 
-      - name: Install OpenPort (official installer)
+      - name: Pinggy Tunnel + Keep Alive
         shell: powershell
         run: |
-          $ErrorActionPreference = "Stop"
-          $installer = "$env:TEMP\openport_installer.exe"
-          Invoke-WebRequest -Uri "https://openport.io/download/openport_latest_windows.exe" -OutFile $installer
-          Start-Process -FilePath $installer -ArgumentList "/S" -Wait
-          Start-Sleep -Seconds 5
+          # Connectivity check
+          $t = Test-NetConnection a.pinggy.io -Port 443
+          Write-Host "Pinggy reachable: $($t.TcpTestSucceeded)"
 
-          # Locate openport.exe wherever the installer put it
-          $exe = $null
-          $cmd = Get-Command openport -ErrorAction SilentlyContinue
-          if ($cmd) { $exe = $cmd.Source }
-          if (-not $exe) {
-            $roots = @($env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:LOCALAPPDATA, "C:\ProgramData")
-            foreach ($r in $roots) {
-              if (-not $r) { continue }
-              $f = Get-ChildItem -Path $r -Filter "openport.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-              if ($f) { $exe = $f.FullName; break }
-            }
-          }
-          if (-not $exe) { throw "openport.exe not found after install" }
+          # Throwaway key so ssh never waits for a password prompt
+          $key = "$env:TEMP\pinggy_key"
+          if (Test-Path $key) { Remove-Item $key, "$key.pub" -Force }
+          ssh-keygen -t ed25519 -N '""' -f $key -q
 
-          Write-Host "OpenPort found at: $exe"
-          "OPENPORT_EXE=$exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-
-      - name: OpenPort Tunnel + Keep Alive
-        shell: powershell
-        run: |
-          $exe = $env:OPENPORT_EXE
           $startTime = Get-Date
-          $maxRun = $startTime.AddMinutes(345)
+          $maxRunTime = $startTime.AddMinutes(345)
           $attempt = 0
 
-          while ((Get-Date) -lt $maxRun) {
+          while ((Get-Date) -lt $maxRunTime) {
             $attempt++
-            $out = "$env:TEMP\op_out_$attempt.txt"
-            $err = "$env:TEMP\op_err_$attempt.txt"
+            $out = "$env:TEMP\pg_out_$attempt.txt"
+            $err = "$env:TEMP\pg_err_$attempt.txt"
 
-            Write-Host "--- Starting OpenPort tunnel (#$attempt) ---"
-            $p = Start-Process -FilePath $exe `
-              -ArgumentList @("3389", "--ip-link-protection", "False") `
-              -RedirectStandardOutput $out -RedirectStandardError $err -NoNewWindow -PassThru
+            Write-Host "--- Starting Pinggy tunnel (#$attempt) ---"
+            $p = Start-Process -FilePath "ssh" -ArgumentList @(
+              "-p", "443",
+              "-i", $key,
+              "-o", "IdentitiesOnly=yes",
+              "-o", "BatchMode=yes",
+              "-o", "StrictHostKeyChecking=no",
+              "-o", "UserKnownHostsFile=NUL",
+              "-o", "ServerAliveInterval=30",
+              "-R0:127.0.0.1:3389",
+              "tcp@a.pinggy.io"
+            ) -RedirectStandardOutput $out -RedirectStandardError $err -NoNewWindow -PassThru
 
-            $seenOut = 0
-            $seenErr = 0
+            $tunnelStart = Get-Date
             $printed = $false
-            $lastBeat = Get-Date
 
-            while (-not $p.HasExited -and (Get-Date) -lt $maxRun) {
-              foreach ($f in @(@($out, "o"), @($err, "e"))) {
-                $path = $f[0]
-                $lines = @()
-                try { $lines = @(Get-Content $path -ErrorAction Stop) } catch {}
-                $seen = if ($f[1] -eq "o") { $seenOut } else { $seenErr }
-                while ($seen -lt $lines.Count) {
-                  $line = "$($lines[$seen])"
-                  $seen++
-                  Write-Host "[OPENPORT] $line"
-                  if ($line -match "(?i)([a-z0-9][a-z0-9\.\-]*\.[a-z]{2,}):(\d{2,5})" -and $line -match "(?i)forward") {
-                    Write-Host "==========================================="
-                    Write-Host "RDP HOST:  $($Matches[1]):$($Matches[2])"
-                    Write-Host "USERNAME:  runneradmin"
-                    Write-Host "PASSWORD:  (your RDP_PASSWORD secret)"
-                    Write-Host "==========================================="
-                    $printed = $true
-                  }
+            while (-not $p.HasExited -and
+                   ((Get-Date) -lt $tunnelStart.AddMinutes(58)) -and
+                   ((Get-Date) -lt $maxRunTime)) {
+
+              $text = ""
+              try { $text += (Get-Content $out -Raw -ErrorAction Stop) } catch {}
+              try { $text += (Get-Content $err -Raw -ErrorAction Stop) } catch {}
+
+              if (-not $printed) {
+                if ("$text" -match "tcp://([a-zA-Z0-9\.\-]+):(\d+)") {
+                  Write-Host "==========================================="
+                  Write-Host "RDP HOST:  $($Matches[1]):$($Matches[2])"
+                  Write-Host "USERNAME:  runneradmin"
+                  Write-Host "PASSWORD:  (your RDP_PASSWORD secret)"
+                  Write-Host "Valid ~58 min, then a NEW address is printed"
+                  Write-Host "==========================================="
+                  $printed = $true
                 }
-                if ($f[1] -eq "o") { $seenOut = $seen } else { $seenErr = $seen }
-              }
-
-              if (((Get-Date) - $lastBeat).TotalSeconds -ge 300) {
-                $el = (Get-Date) - $startTime
-                Write-Host "Alive | Elapsed: $($el.ToString('hh\:mm\:ss')) | Address printed: $printed"
-                $lastBeat = Get-Date
+                elseif (((Get-Date) - $tunnelStart).TotalSeconds -gt 45) {
+                  Write-Host "No address after 45s. Raw output:"
+                  Write-Host $text
+                  break   # retry instead of waiting an hour
+                }
               }
               Start-Sleep -Seconds 5
             }
 
             if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
-            Write-Host "OpenPort exited - restarting in 5s (the port may change, check the newest RDP HOST)"
-            Start-Sleep -Seconds 5
+            Write-Host "Tunnel ended - restarting..."
+            Start-Sleep -Seconds 3
           }
